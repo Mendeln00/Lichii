@@ -377,6 +377,10 @@ void UDPClient::ReleasePad(std::size_t pad_index) {
         return;
     }
     ResetControllerInput(GetPadIdentifier(pad_index));
+    if (pad_index == 0) {
+        // OnPadData mirrors this pad's touch to the console touchscreen
+        ResetControllerInput(touch_identifier);
+    }
 }
 
 std::optional<std::chrono::steady_clock::time_point> UDPClient::ExpirePads(std::size_t client) {
