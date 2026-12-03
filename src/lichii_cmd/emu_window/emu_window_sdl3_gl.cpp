@@ -29,9 +29,11 @@ void* SDLGLGetProcAddress(const char* proc_name) {
 
 class SDLGLContext : public Core::Frontend::GraphicsContext {
 public:
-    /// Takes ownership of a context that SDL_GL_CreateContext created for the window
-    explicit SDLGLContext(SDL_Window* window_, SDL_GLContext context_)
-        : window{window_}, context{context_} {}
+    /// Takes ownership of a context that SDL_GL_CreateContext created for the window. Makes it
+    /// current and done under make_current_mutex_, which the window owns.
+    explicit SDLGLContext(SDL_Window* window_, SDL_GLContext context_,
+                          std::mutex& make_current_mutex_)
+        : window{window_}, context{context_}, make_current_mutex{make_current_mutex_} {}
 
     ~SDLGLContext() {
         DoneCurrent();
@@ -46,21 +48,31 @@ public:
         if (is_current) {
             return;
         }
-        // SDL3 returns true on success, unlike SDL2's 0.
-        is_current = SDL_GL_MakeCurrent(window, context);
+        {
+            std::scoped_lock lock{make_current_mutex};
+            // SDL3 returns true on success, unlike SDL2's 0.
+            is_current = SDL_GL_MakeCurrent(window, context);
+        }
+        if (!is_current) {
+            LOG_CRITICAL(Frontend, "Failed to make an SDL3 GL context current: {}", SDL_GetError());
+        }
     }
 
     void DoneCurrent() override {
         if (!is_current) {
             return;
         }
-        SDL_GL_MakeCurrent(window, nullptr);
+        {
+            std::scoped_lock lock{make_current_mutex};
+            SDL_GL_MakeCurrent(window, nullptr);
+        }
         is_current = false;
     }
 
 private:
     SDL_Window* window;
     SDL_GLContext context;
+    std::mutex& make_current_mutex;
     bool is_current = false;
 };
 
@@ -156,7 +168,7 @@ std::unique_ptr<Core::Frontend::GraphicsContext> EmuWindow_SDL3_GL::CreateShared
     // Any failure exits, like the constructor's checks: callers use the returned context without a
     // null check, and the renderer must not go on in the wrong context or start a worker without
     // one.
-    std::scoped_lock lock{shared_context_mutex};
+    std::scoped_lock lock{make_current_mutex};
     const SDL_GLContext previous_context = SDL_GL_GetCurrentContext();
     if (!SDL_GL_MakeCurrent(render_window, window_context)) {
         LOG_CRITICAL(Frontend, "Failed to make the window's GL context current: {}",
@@ -172,5 +184,5 @@ std::unique_ptr<Core::Frontend::GraphicsContext> EmuWindow_SDL3_GL::CreateShared
         LOG_CRITICAL(Frontend, "Failed to restore the GL context: {}", SDL_GetError());
         exit(1);
     }
-    return std::make_unique<SDLGLContext>(render_window, context);
+    return std::make_unique<SDLGLContext>(render_window, context, make_current_mutex);
 }

@@ -37,6 +37,9 @@ private:
     /// The OpenGL context associated with the core
     std::unique_ptr<Core::Frontend::GraphicsContext> core_context;
 
-    /// Serializes CreateSharedContext, which borrows window_context on the calling thread
-    mutable std::mutex shared_context_mutex;
+    /// Serializes making contexts current on render_window and creating shared ones.
+    /// CreateSharedContext borrows window_context on the calling thread, and wglMakeCurrent failed
+    /// now and then (Windows, NVIDIA) when the shader workers made their contexts current on the
+    /// window at the same time.
+    mutable std::mutex make_current_mutex;
 };
