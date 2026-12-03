@@ -29,9 +29,9 @@ void* SDLGLGetProcAddress(const char* proc_name) {
 
 class SDLGLContext : public Core::Frontend::GraphicsContext {
 public:
-    explicit SDLGLContext(SDL_Window* window_) : window{window_} {
-        context = SDL_GL_CreateContext(window);
-    }
+    /// Takes ownership of a context that SDL_GL_CreateContext created for the window
+    explicit SDLGLContext(SDL_Window* window_, SDL_GLContext context_)
+        : window{window_}, context{context_} {}
 
     ~SDLGLContext() {
         DoneCurrent();
@@ -124,10 +124,6 @@ EmuWindow_SDL3_GL::EmuWindow_SDL3_GL(InputCommon::InputSubsystem* input_subsyste
     }
 
     core_context = CreateSharedContext();
-    if (core_context == nullptr) {
-        LOG_CRITICAL(Frontend, "Failed to create shared SDL3 GL context: {}", SDL_GetError());
-        exit(1);
-    }
 
     if (!gladLoadGLLoader(static_cast<GLADloadproc>(SDLGLGetProcAddress))) {
         LOG_CRITICAL(Frontend, "Failed to initialize GL functions! {}", SDL_GetError());
@@ -157,14 +153,24 @@ std::unique_ptr<Core::Frontend::GraphicsContext> EmuWindow_SDL3_GL::CreateShared
     // the calling thread. Make the window's context current for the creation so every shared
     // context joins its share group, then give the calling thread back the context it had: the
     // OpenGL renderer creates its shader workers' contexts in the middle of its own setup.
+    // Any failure exits, like the constructor's checks: callers use the returned context without a
+    // null check, and the renderer must not go on in the wrong context or start a worker without
+    // one.
     std::scoped_lock lock{shared_context_mutex};
     const SDL_GLContext previous_context = SDL_GL_GetCurrentContext();
     if (!SDL_GL_MakeCurrent(render_window, window_context)) {
-        LOG_ERROR(Frontend, "Failed to make the window's GL context current: {}", SDL_GetError());
+        LOG_CRITICAL(Frontend, "Failed to make the window's GL context current: {}",
+                     SDL_GetError());
+        exit(1);
     }
-    auto context = std::make_unique<SDLGLContext>(render_window);
+    const SDL_GLContext context = SDL_GL_CreateContext(render_window);
+    if (context == nullptr) {
+        LOG_CRITICAL(Frontend, "Failed to create shared SDL3 GL context: {}", SDL_GetError());
+        exit(1);
+    }
     if (!SDL_GL_MakeCurrent(render_window, previous_context)) {
-        LOG_ERROR(Frontend, "Failed to restore the GL context: {}", SDL_GetError());
+        LOG_CRITICAL(Frontend, "Failed to restore the GL context: {}", SDL_GetError());
+        exit(1);
     }
-    return context;
+    return std::make_unique<SDLGLContext>(render_window, context);
 }
