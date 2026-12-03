@@ -118,12 +118,12 @@ EmuWindow_SDL3_GL::EmuWindow_SDL3_GL(InputCommon::InputSubsystem* input_subsyste
     }
 
     window_context = SDL_GL_CreateContext(render_window);
-    core_context = CreateSharedContext();
-
     if (window_context == nullptr) {
         LOG_CRITICAL(Frontend, "Failed to create SDL3 GL context: {}", SDL_GetError());
         exit(1);
     }
+
+    core_context = CreateSharedContext();
     if (core_context == nullptr) {
         LOG_CRITICAL(Frontend, "Failed to create shared SDL3 GL context: {}", SDL_GetError());
         exit(1);
@@ -153,5 +153,18 @@ EmuWindow_SDL3_GL::~EmuWindow_SDL3_GL() {
 }
 
 std::unique_ptr<Core::Frontend::GraphicsContext> EmuWindow_SDL3_GL::CreateSharedContext() const {
-    return std::make_unique<SDLGLContext>(render_window);
+    // With SDL_GL_SHARE_WITH_CURRENT_CONTEXT, SDL shares a new context with the context current on
+    // the calling thread. Make the window's context current for the creation so every shared
+    // context joins its share group, then give the calling thread back the context it had: the
+    // OpenGL renderer creates its shader workers' contexts in the middle of its own setup.
+    std::scoped_lock lock{shared_context_mutex};
+    const SDL_GLContext previous_context = SDL_GL_GetCurrentContext();
+    if (!SDL_GL_MakeCurrent(render_window, window_context)) {
+        LOG_ERROR(Frontend, "Failed to make the window's GL context current: {}", SDL_GetError());
+    }
+    auto context = std::make_unique<SDLGLContext>(render_window);
+    if (!SDL_GL_MakeCurrent(render_window, previous_context)) {
+        LOG_ERROR(Frontend, "Failed to restore the GL context: {}", SDL_GetError());
+    }
+    return context;
 }

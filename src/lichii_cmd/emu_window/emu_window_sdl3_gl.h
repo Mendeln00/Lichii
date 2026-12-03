@@ -6,6 +6,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <SDL3/SDL.h>
 #include "core/frontend/emu_window.h"
 #include "lichii_cmd/emu_window/emu_window_sdl3.h"
@@ -35,4 +36,7 @@ private:
 
     /// The OpenGL context associated with the core
     std::unique_ptr<Core::Frontend::GraphicsContext> core_context;
+
+    /// Serializes CreateSharedContext, which borrows window_context on the calling thread
+    mutable std::mutex shared_context_mutex;
 };
