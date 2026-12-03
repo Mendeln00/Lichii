@@ -53,8 +53,11 @@ public:
             // SDL3 returns true on success, unlike SDL2's 0.
             is_current = SDL_GL_MakeCurrent(window, context);
         }
+        // Exit on failure, like CreateSharedContext: callers go on to issue GL calls, and a shader
+        // worker gets its context only here, since CreateSharedContext made it on another thread.
         if (!is_current) {
             LOG_CRITICAL(Frontend, "Failed to make an SDL3 GL context current: {}", SDL_GetError());
+            exit(1);
         }
     }
 
