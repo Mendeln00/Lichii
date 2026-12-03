@@ -46,7 +46,8 @@ public:
         if (is_current) {
             return;
         }
-        is_current = SDL_GL_MakeCurrent(window, context) == 0;
+        // SDL3 returns true on success, unlike SDL2's 0.
+        is_current = SDL_GL_MakeCurrent(window, context);
     }
 
     void DoneCurrent() override {
