@@ -2426,7 +2426,7 @@ TEST_CASE("Legacy compute launch rejects a shader capture error",
     compute.CallMethod(f.system, KEPLER_COMPUTE_REG_INDEX(launch_desc_loc),
                        static_cast<u32>(MappedPages::gpu_address >> 8), true);
     const auto launch = [&] {
-        compute.CallMethod(f.system, KEPLER_COMPUTE_REG_INDEX(launch), 0, true);
+        compute.CallMethod(f.system, KEPLER_COMPUTE_REG_INDEX(launch), 3, true);
     };
     u32 captures{};
     rasterizer.dispatch_compute = [&] {
@@ -2439,6 +2439,28 @@ TEST_CASE("Legacy compute launch rejects a shader capture error",
     rasterizer.dispatch_compute = [&] { ++captures; };
     REQUIRE_NOTHROW(launch());
     CHECK(captures == 2);
+}
+
+TEST_CASE("Legacy compute launch runs only a scheduled QMD",
+          "[video_core][legacy_compute_capture]") {
+    Fixture f;
+    MappedPages pages{f};
+    FencedReports rasterizer{f.memory};
+    Tegra::Engines::KeplerCompute compute{f.memory};
+    compute.BindRasterizer(&rasterizer);
+    compute.CallMethod(f.system, KEPLER_COMPUTE_REG_INDEX(launch_desc_loc),
+                       static_cast<u32>(MappedPages::gpu_address >> 8), true);
+    u32 dispatches{};
+    rasterizer.dispatch_compute = [&] { ++dispatches; };
+    const auto signal = [&](u32 argument) {
+        compute.CallMethod(f.system, KEPLER_COMPUTE_REG_INDEX(launch), argument, true);
+        return std::exchange(dispatches, 0);
+    };
+    // Bit 0 invalidates the QMD, bit 1 schedules it.
+    CHECK(signal(0) == 0);
+    CHECK(signal(1) == 0);
+    CHECK(signal(2) == 1);
+    CHECK(signal(3) == 1);
 }
 
 TEST_CASE("Split tells guest memory writes from what only the GPU caches hold",
