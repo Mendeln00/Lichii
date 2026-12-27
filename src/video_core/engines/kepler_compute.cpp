@@ -650,14 +650,25 @@ void KeplerCompute::CallMethod(Core::System& system, u32 method, u32 method_argu
 
     switch (method) {
     case KEPLER_COMPUTE_REG_INDEX(exec_upload): {
+        UploadInfo info{.upload_address = upload_address,
+                        .exec_address = upload_state.ExecTargetAddress(),
+                        .copy_size = upload_state.GetUploadSize(),
+                        .was_dirty = upload_dirty};
+        // Only the register launch below reads and clears this list. Native (QMD) launches never
+        // do, so in Ocarina it grew by one entry per upload for the whole session (768 MiB after
+        // ~90 minutes). A launch only looks at uploads since the previous one: keep the newest.
+        if (uploads.size() >= MaxPendingUploads) {
+            uploads.erase(uploads.begin(), uploads.begin() + MaxPendingUploads / 2);
+        }
+        uploads.push_back(info);
         upload_state.ProcessExec(regs.exec_upload.linear != 0);
-        received_bytes.clear();
         break;
     }
     case KEPLER_COMPUTE_REG_INDEX(data_upload): {
-        const u32 received = upload_state.GetReceivedSize();
+        upload_address = current_dma_segment;
+        upload_dirty = current_dirty;
+        current_dirty = false;
         upload_state.ProcessData(method_argument, is_last_call);
-        NoteUploadData(received);
         break;
     }
     case KEPLER_COMPUTE_REG_INDEX(launch): {
@@ -665,6 +676,18 @@ void KeplerCompute::CallMethod(Core::System& system, u32 method, u32 method_argu
         if (!(method_argument & 2)) {
             break;
         }
+        const GPUVAddr launch_desc_loc = regs.launch_desc_loc.Address();
+
+        for (auto& data : uploads) {
+            const GPUVAddr offset = data.exec_address - launch_desc_loc;
+            if (offset / sizeof(u32) == LAUNCH_REG_INDEX(grid_dim_x)) {
+                const bool source_dirty = memory_manager.IsMemoryDirty(data.upload_address, data.copy_size);
+                if (data.was_dirty || source_dirty) {
+                    indirect_compute = {data.upload_address};
+                }
+            }
+        }
+        uploads.clear();
         ProcessLaunch();
         indirect_compute = std::nullopt;
         break;
@@ -684,9 +707,10 @@ void KeplerCompute::CallMultiMethod(Core::System& system, u32 method, const u32*
             native_registers[method] = base_start[amount - 1];
         }
         regs.reg_array[method] = base_start[amount - 1];
-        const u32 received = upload_state.GetReceivedSize();
+        upload_address = current_dma_segment;
+        upload_dirty = current_dirty;
+        current_dirty = false;
         upload_state.ProcessData(base_start, amount);
-        NoteUploadData(received);
         return;
     }
     if (native_mode) {
@@ -705,6 +729,8 @@ void KeplerCompute::CallMultiMethod(Core::System& system, u32 method, const u32*
 /// Set up the compute registers from the native descriptor and submit the dispatch.
 /// Returns true if the dispatch was submitted, skipped, or replaced.
 bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& descriptor) {
+    // A native launch consumes the uploads made for it (the register launch does the same).
+    uploads.clear();
     // A grid of GPU-written list words (Nx2ListIndirect): one slot's three words, which the host
     // GPU dispatches from, or placeholders of several, whose words the back reads.
     NativeQmdScheduler::Descriptor resolved;
@@ -2336,119 +2362,10 @@ bool KeplerCompute::TryFireEmblemUpscale(bool allow_history) {
     return done;
 }
 
-void KeplerCompute::NoteUploadData(u32 received_before) {
-    const bool dirty = std::exchange(current_dirty, false);
-    if (native_mode) {
-        return; // Only ResolveUploadedGrid reads what this notes, for the register launch.
-    }
-    const u32 received = upload_state.GetReceivedSize();
-    if (received != received_before) {
-        received_bytes.push_back({.source = current_dma_segment,
-                                  .offset = received_before,
-                                  .size = received - received_before,
-                                  .was_dirty = dirty});
-    }
-    if (upload_state.GetWrittenSize() != received) {
-        return;
-    }
-    const auto note = [this](const UploadedBytes& bytes) {
-        // A guest that uploads and never launches must not grow the list: keep the newest.
-        if (uploads.size() >= MaxPendingUploads) {
-            uploads.erase(uploads.begin(), uploads.begin() + MaxPendingUploads / 2);
-        }
-        uploads.push_back(bytes);
-    };
-    const u32 line_length = regs.upload.line_length_in;
-    if (!regs.exec_upload.linear) {
-        // Swizzled: which bytes went where does not matter to a grid, only that they replaced it.
-        if (!received_bytes.empty() && received == upload_state.GetUploadSize()) {
-            const Upload::WrittenRange range = Upload::UploadedRange(regs.upload, false);
-            note({.address = range.address, .size = range.size});
-        }
-    } else if (line_length != 0) {
-        const GPUVAddr target = regs.upload.dest.Address();
-        for (const ReceivedBytes& bytes : received_bytes) {
-            for (u32 done = 0; done < bytes.size;) {
-                const u32 offset = bytes.offset + done;
-                const u32 column = offset % line_length;
-                const u32 count = (std::min)(line_length - column, bytes.size - done);
-                note({.address =
-                          target + u64{offset / line_length} * regs.upload.dest.pitch + column,
-                      .size = count,
-                      .source = bytes.source + done,
-                      .was_dirty = bytes.was_dirty});
-                done += count;
-            }
-        }
-    }
-    received_bytes.clear();
-}
-
-const KeplerCompute::UploadedBytes* KeplerCompute::FindUploadedBytes(GPUVAddr address,
-                                                                     u64 size) const {
-    const auto bytes = std::find_if(uploads.rbegin(), uploads.rend(), [&](const auto& written) {
-        return address < written.address + written.size && written.address < address + size;
-    });
-    if (bytes == uploads.rend() || !bytes->source || address < bytes->address ||
-        address + size > bytes->address + bytes->size) {
-        return nullptr;
-    }
-    return &*bytes;
-}
-
-void KeplerCompute::ResolveUploadedGrid(GPUVAddr grid_address) {
-    constexpr u32 XSize = sizeof(u32);
-    constexpr u32 YZSize = sizeof(u16);
-    const GPUVAddr y_address = grid_address + XSize;
-    const GPUVAddr z_address = y_address + YZSize;
-    const UploadedBytes* const x = FindUploadedBytes(grid_address, XSize);
-    const UploadedBytes* const y = FindUploadedBytes(y_address, YZSize);
-    const UploadedBytes* const z = FindUploadedBytes(z_address, YZSize);
-    const auto gpu_wrote = [this](const UploadedBytes* bytes) {
-        return bytes != nullptr &&
-               (bytes->was_dirty || memory_manager.IsMemoryDirty(*bytes->source, bytes->size));
-    };
-    const bool x_dirty = gpu_wrote(x);
-    const bool y_dirty = y == x ? x_dirty : gpu_wrote(y);
-    const bool z_dirty = z == y ? y_dirty : gpu_wrote(z);
-    if (!x_dirty && !y_dirty && !z_dirty) {
-        return;
-    }
-    const auto source = [](const UploadedBytes* bytes, GPUVAddr address) {
-        return *bytes->source + (address - bytes->address);
-    };
-    // The host reads three words in a row. The descriptor has y and z in one, so the guest uploads
-    // each on its own from such words.
-    if (x != nullptr && y != nullptr && z != nullptr) {
-        const GPUVAddr words = source(x, grid_address);
-        if (source(y, y_address) == words + sizeof(u32) &&
-            source(z, z_address) == words + 2 * sizeof(u32)) {
-            indirect_compute = words;
-            return;
-        }
-    }
-    const auto read = [&](const UploadedBytes* bytes, GPUVAddr address, u32 size) {
-        u32 value{};
-        memory_manager.ReadBlock(source(bytes, address), &value, size);
-        return value;
-    };
-    if (x_dirty) {
-        launch_description.grid_dim_x.Assign(read(x, grid_address, XSize));
-    }
-    if (y_dirty) {
-        launch_description.grid_dim_y.Assign(read(y, y_address, YZSize));
-    }
-    if (z_dirty) {
-        launch_description.grid_dim_z.Assign(read(z, z_address, YZSize));
-    }
-}
-
 void KeplerCompute::ProcessLaunch() {
     const GPUVAddr launch_desc_loc = regs.launch_desc_loc.Address();
     memory_manager.ReadBlockUnsafe(launch_desc_loc, &launch_description,
                                    LaunchParams::NUM_LAUNCH_PARAMETERS * sizeof(u32));
-    ResolveUploadedGrid(launch_desc_loc + LAUNCH_REG_INDEX(grid_dim_x) * sizeof(u32));
-    uploads.clear();
     try {
         rasterizer->DispatchCompute();
     } catch (const Shader::Exception& error) {

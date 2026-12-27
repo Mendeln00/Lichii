@@ -518,18 +518,6 @@ private:
 
     void ProcessLaunch();
 
-    /// Notes where the data came from that a data method brought, once the upload wrote it.
-    /// `received_before`: the size of the upload's data before that method.
-    void NoteUploadData(u32 received_before);
-
-    struct UploadedBytes;
-    /// The upload [address, address + size) in guest memory is from, if one wrote all of it.
-    [[nodiscard]] const UploadedBytes* FindUploadedBytes(GPUVAddr address, u64 size) const;
-
-    /// A command list has the words the CPU last saw. Where the GPU wrote the grid that was
-    /// uploaded to the descriptor, dispatches from there, or reads it back if the host cannot.
-    void ResolveUploadedGrid(GPUVAddr grid_address);
-
     void ConsumeSinkImpl(Core::System& system) override;
 
     /// Retrieves information about a specific TIC entry from the TIC buffer.
@@ -541,24 +529,17 @@ private:
     MemoryManager& memory_manager;
     VideoCore::RasterizerInterface* rasterizer = nullptr;
     Upload::State upload_state;
+    GPUVAddr upload_address;
+    bool upload_dirty{};
 
-    /// Data of the current upload that is not written yet.
-    struct ReceivedBytes {
-        GPUVAddr source{};
-        u32 offset{}; ///< In the upload
-        u32 size{};
-        bool was_dirty{};
-    };
-    std::vector<ReceivedBytes> received_bytes;
-    /// Bytes uploads wrote since the last launch, oldest first.
-    struct UploadedBytes {
-        GPUVAddr address{};
-        u64 size{};
-        std::optional<GPUVAddr> source{}; ///< None: not in the same order there
-        bool was_dirty{};
+    struct UploadInfo {
+        GPUVAddr upload_address;
+        GPUVAddr exec_address;
+        u32 copy_size;
+        bool was_dirty;
     };
     static constexpr size_t MaxPendingUploads = 4096;
-    std::vector<UploadedBytes> uploads;
+    std::vector<UploadInfo> uploads;
     std::optional<GPUVAddr> indirect_compute{};
     std::optional<u32> indirect_list_slot{};
     /// The front's GPU-written list words in this engine's macros (Nx2ListIndirect).
