@@ -91,6 +91,16 @@ public:
         return copy_size;
     }
 
+    /// How many bytes of the upload the data methods brought so far.
+    u32 GetReceivedSize() const {
+        return write_offset;
+    }
+
+    /// How many of them are written to the target; the others wait for more data.
+    u32 GetWrittenSize() const {
+        return flushed_offset;
+    }
+
 private:
     void ProcessData(std::span<const u8> read_buffer);
 
