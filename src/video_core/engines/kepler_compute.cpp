@@ -650,24 +650,19 @@ void KeplerCompute::CallMethod(Core::System& system, u32 method, u32 method_argu
 
     switch (method) {
     case KEPLER_COMPUTE_REG_INDEX(exec_upload): {
-        UploadInfo info{.upload_address = upload_address,
-                        .exec_address = upload_state.ExecTargetAddress(),
-                        .copy_size = upload_state.GetUploadSize(),
-                        .was_dirty = upload_dirty};
         // Only the register launch below reads and clears this list. Native (QMD) launches never
         // do, so in Ocarina it grew by one entry per upload for the whole session (768 MiB after
         // ~90 minutes). A launch only looks at uploads since the previous one: keep the newest.
         if (uploads.size() >= MaxPendingUploads) {
             uploads.erase(uploads.begin(), uploads.begin() + MaxPendingUploads / 2);
         }
-        uploads.push_back(info);
         upload_state.ProcessExec(regs.exec_upload.linear != 0);
+        uploads.push_back({.exec_address = upload_state.ExecTargetAddress(),
+                           .copy_size = upload_state.GetUploadSize()});
         break;
     }
     case KEPLER_COMPUTE_REG_INDEX(data_upload): {
-        upload_address = current_dma_segment;
-        upload_dirty = current_dirty;
-        current_dirty = false;
+        NoteUploadSource();
         upload_state.ProcessData(method_argument, is_last_call);
         break;
     }
@@ -676,16 +671,22 @@ void KeplerCompute::CallMethod(Core::System& system, u32 method, u32 method_argu
         if (!(method_argument & 2)) {
             break;
         }
-        const GPUVAddr launch_desc_loc = regs.launch_desc_loc.Address();
+        const GPUVAddr grid_address =
+            regs.launch_desc_loc.Address() + LAUNCH_REG_INDEX(grid_dim_x) * sizeof(u32);
 
-        for (auto& data : uploads) {
-            const GPUVAddr offset = data.exec_address - launch_desc_loc;
-            if (offset / sizeof(u32) == LAUNCH_REG_INDEX(grid_dim_x)) {
-                const bool source_dirty = memory_manager.IsMemoryDirty(data.upload_address, data.copy_size);
-                if (data.was_dirty || source_dirty) {
-                    indirect_compute = {data.upload_address};
-                }
+        // The descriptor holds the grid of the last upload that wrote it. If the GPU wrote what
+        // that upload read, the host dispatches from there.
+        for (auto data = uploads.rbegin(); data != uploads.rend(); ++data) {
+            const GPUVAddr offset = grid_address - data->exec_address;
+            if (!data->upload_address || offset >= data->copy_size) {
+                continue;
             }
+            if (offset == 0 &&
+                (data->was_dirty ||
+                 memory_manager.IsMemoryDirty(*data->upload_address, data->copy_size))) {
+                indirect_compute = data->upload_address;
+            }
+            break;
         }
         uploads.clear();
         ProcessLaunch();
@@ -707,9 +708,7 @@ void KeplerCompute::CallMultiMethod(Core::System& system, u32 method, const u32*
             native_registers[method] = base_start[amount - 1];
         }
         regs.reg_array[method] = base_start[amount - 1];
-        upload_address = current_dma_segment;
-        upload_dirty = current_dirty;
-        current_dirty = false;
+        NoteUploadSource();
         upload_state.ProcessData(base_start, amount);
         return;
     }
@@ -2360,6 +2359,18 @@ bool KeplerCompute::TryFireEmblemUpscale(bool allow_history) {
                  output->Width(), output->Height(), jitter->offset[0], jitter->offset[1]);
     }
     return done;
+}
+
+void KeplerCompute::NoteUploadSource() {
+    const bool dirty = std::exchange(current_dirty, false);
+    if (uploads.empty()) {
+        return;
+    }
+    UploadInfo& upload = uploads.back();
+    if (!upload.upload_address) {
+        upload.upload_address = current_dma_segment;
+    }
+    upload.was_dirty |= dirty;
 }
 
 void KeplerCompute::ProcessLaunch() {

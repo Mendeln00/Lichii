@@ -2463,6 +2463,88 @@ TEST_CASE("Legacy compute launch runs only a scheduled QMD",
     CHECK(signal(3) == 1);
 }
 
+TEST_CASE("Legacy compute launch takes its grid from the last upload that wrote it",
+          "[video_core][legacy_compute_capture]") {
+    Fixture f;
+    MappedPages pages{f};
+    FencedReports rasterizer{f.memory};
+    Tegra::Engines::KeplerCompute compute{f.memory};
+    compute.BindRasterizer(&rasterizer);
+    constexpr GPUVAddr qmd = MappedPages::gpu_address;
+    constexpr GPUVAddr grid = qmd + LAUNCH_REG_INDEX(grid_dim_x) * sizeof(u32);
+    constexpr GPUVAddr constants = MappedPages::gpu_address + 0x800;
+    constexpr GPUVAddr arguments = MappedPages::gpu_address + 0x1000; // Written by the GPU
+    constexpr GPUVAddr list = MappedPages::gpu_address + 0x1800;      // Written by the CPU
+    const auto call = [&](u32 method, u32 argument) {
+        compute.CallMethod(f.system, method, argument, true);
+    };
+    const auto upload = [&](GPUVAddr to, GPUVAddr from, u32 words = 1) {
+        call(KEPLER_COMPUTE_REG_INDEX(upload.line_length_in), words * sizeof(u32));
+        call(KEPLER_COMPUTE_REG_INDEX(upload.line_count), 1);
+        call(KEPLER_COMPUTE_REG_INDEX(upload.dest.address_high), static_cast<u32>(to >> 32));
+        call(KEPLER_COMPUTE_REG_INDEX(upload.dest.address_low), static_cast<u32>(to));
+        call(KEPLER_COMPUTE_REG_INDEX(exec_upload), 1);
+        // As DmaPusher does before it sends the data.
+        compute.current_dma_segment = from;
+        compute.current_dirty = from == arguments;
+        if (words == 1) {
+            call(KEPLER_COMPUTE_REG_INDEX(data_upload), 1);
+            return;
+        }
+        const std::vector<u32> data(words, 1);
+        compute.CallMultiMethod(f.system, KEPLER_COMPUTE_REG_INDEX(data_upload), data.data(), words,
+                                words);
+    };
+    std::optional<GPUVAddr> source;
+    rasterizer.dispatch_compute = [&] { source = compute.GetIndirectComputeAddress(); };
+    const auto invalidate = [&] { call(KEPLER_COMPUTE_REG_INDEX(launch), 1); };
+    const auto launch = [&] {
+        source.reset();
+        call(KEPLER_COMPUTE_REG_INDEX(launch), 2);
+        return source;
+    };
+    const std::optional<GPUVAddr> direct;
+    const std::optional<GPUVAddr> indirect{arguments};
+    call(KEPLER_COMPUTE_REG_INDEX(launch_desc_loc), static_cast<u32>(qmd >> 8));
+
+    CHECK(launch() == direct);
+    upload(grid, list);
+    CHECK(launch() == direct);
+    upload(grid, arguments);
+    CHECK(launch() == indirect);
+    // A launch uses up the uploads before it.
+    CHECK(launch() == direct);
+
+    // The shader's copy of the grid, on either side of the descriptor's.
+    upload(constants, arguments, 3);
+    upload(grid, arguments);
+    CHECK(launch() == indirect);
+    upload(grid, arguments);
+    upload(constants, arguments, 3);
+    CHECK(launch() == indirect);
+    upload(constants, arguments, 3);
+    upload(grid, list);
+    CHECK(launch() == direct);
+
+    // An invalidation keeps the uploads.
+    upload(grid, arguments);
+    invalidate();
+    CHECK(launch() == indirect);
+
+    // A later upload of the grid, alone or with the whole descriptor, replaces an earlier one.
+    upload(grid, arguments);
+    invalidate();
+    upload(grid, list);
+    CHECK(launch() == direct);
+    upload(grid, arguments);
+    invalidate();
+    upload(qmd, list, 64);
+    CHECK(launch() == direct);
+    upload(qmd, list, 64);
+    upload(grid, arguments);
+    CHECK(launch() == indirect);
+}
+
 TEST_CASE("Split tells guest memory writes from what only the GPU caches hold",
           "[video_core][gpu_split_dependencies]") {
     using Access = VideoCommon::GpuSplitTestAccess;

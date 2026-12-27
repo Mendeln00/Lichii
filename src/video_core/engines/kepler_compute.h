@@ -518,6 +518,9 @@ private:
 
     void ProcessLaunch();
 
+    /// Notes where the data of the last upload comes from, as DmaPusher says before it sends it.
+    void NoteUploadSource();
+
     void ConsumeSinkImpl(Core::System& system) override;
 
     /// Retrieves information about a specific TIC entry from the TIC buffer.
@@ -529,14 +532,12 @@ private:
     MemoryManager& memory_manager;
     VideoCore::RasterizerInterface* rasterizer = nullptr;
     Upload::State upload_state;
-    GPUVAddr upload_address;
-    bool upload_dirty{};
 
     struct UploadInfo {
-        GPUVAddr upload_address;
-        GPUVAddr exec_address;
-        u32 copy_size;
-        bool was_dirty;
+        std::optional<GPUVAddr> upload_address{}; ///< Where its data came from, once it did
+        GPUVAddr exec_address{};
+        u32 copy_size{};
+        bool was_dirty{};
     };
     static constexpr size_t MaxPendingUploads = 4096;
     std::vector<UploadInfo> uploads;
