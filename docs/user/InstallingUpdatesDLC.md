@@ -3,6 +3,8 @@
 Use this guide when you want to install or disable separate Update or DLC files in Lichii.
 
 > **Note:** Merged NSP/XCI files that already combine the base game with Updates/DLC do not require installation to NAND.
+>
+> Updates and DLC kept next to the game also work without installation, unless **Also scan game folders for updates and DLC** is off. The command-line app `eden-cli` looks for them in the folder of the game it starts, not in subfolders.
 
 ## Prerequisites
 

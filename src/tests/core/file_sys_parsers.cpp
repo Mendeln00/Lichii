@@ -850,6 +850,66 @@ TEST_CASE("A secondary update program keeps its package's CNMT version", "[boot-
     CHECK(versions.front().version == 0x90000);
 }
 
+TEST_CASE("Updates and DLC next to a game are registered", "[core][file_sys][game_folder]") {
+    constexpr u64 Base = 0x0100ABCD00010000ULL;
+    constexpr u64 Other = 0x0100ABCD00020000ULL;
+    constexpr u64 Update = GetUpdateTitleID(Base);
+    constexpr u64 Dlc = Base + 0x1001;
+    const auto container = [](u64 title_id, TitleType type, u32 version) {
+        const bool dlc = type == TitleType::AOC;
+        CNMTHeader header{};
+        header.title_id = title_id;
+        header.title_version = version;
+        header.type = type;
+        header.table_offset = sizeof(OptionalHeader);
+        header.number_content_entries = 1;
+        ContentRecord record{};
+        record.type = dlc ? ContentRecordType::Data : ContentRecordType::Program;
+        record.nca_id.fill(0x11);
+        const CNMT cnmt{header, {}, {record}, {}};
+        return MakePfs0WithFiles({
+            {"title.cnmt.nca",
+             MakeDiscoveryNca(title_id, NcaHeader::ContentType::Meta,
+                              MakePfs0WithFiles({{"title.cnmt", cnmt.Serialize()}}))},
+            {"11111111111111111111111111111111.nca",
+             MakeDiscoveryNca(title_id,
+                              dlc ? NcaHeader::ContentType::PublicData
+                                  : NcaHeader::ContentType::Program,
+                              MakePfs0WithFiles({{"main", {0}}}))},
+        });
+    };
+    const auto folder = std::make_shared<VectorVfsDirectory>();
+    const auto add = [&folder](std::string name, std::vector<u8> data) {
+        auto file = std::make_shared<VectorVfsFile>(std::move(data), std::move(name), folder);
+        folder->AddFile(file);
+        return file;
+    };
+    const auto game = add("game.nsp", container(Base, TitleType::Application, 0));
+    add("update 1.nsp", container(Update, TitleType::Update, 0x10000));
+    add("update 2.NSP", container(Update, TitleType::Update, 0x20000));
+    add("dlc.nsp", container(Dlc, TitleType::AOC, 0));
+    add("other.nsp", container(Other, TitleType::Application, 0));
+    add("broken.nsp", {1, 2, 3});
+    add("update.txt", container(Update, TitleType::Update, 0x30000));
+
+    ManualContentProvider provider;
+    provider.AddEntriesFromGameFolder(game);
+
+    const auto versions = provider.ListUpdateVersions(Update);
+    REQUIRE(versions.size() == 2);
+    CHECK(versions.front().version == 0x20000);
+    CHECK(provider.HasEntry(Update, ContentRecordType::Program));
+    CHECK(provider.HasEntry(Dlc, ContentRecordType::Data));
+    // The caller registers the game itself, and other games stay out.
+    CHECK(provider.ListEntriesFilter(TitleType::Application, {}, {}).empty());
+
+    // A file without a folder adds nothing.
+    ManualContentProvider alone;
+    alone.AddEntriesFromGameFolder(MakeFile({0}));
+    alone.AddEntriesFromGameFolder(nullptr);
+    CHECK(alone.ListEntriesFilter({}, {}, {}).empty());
+}
+
 TEST_CASE("Manual update registration ignores unsupported content record types", "[boot-version]") {
     constexpr u64 Update = GetUpdateTitleID(0x0400ABCD00010000ULL);
     constexpr u32 Version = 0x90000;
