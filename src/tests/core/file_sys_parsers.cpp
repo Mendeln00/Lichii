@@ -851,11 +851,34 @@ TEST_CASE("A secondary update program keeps its package's CNMT version", "[boot-
     CHECK(versions.front().version == 0x90000);
 }
 
+// A folder in memory whose files lead back to it, as those on disk do.
+struct GameFolder {
+    std::shared_ptr<VectorVfsDirectory> dir = std::make_shared<VectorVfsDirectory>();
+
+    GameFolder() = default;
+    // The files own the folder that owns them.
+    ~GameFolder() {
+        for (const auto& file : dir->GetFiles()) {
+            dir->DeleteFile(file->GetName());
+        }
+    }
+    GameFolder(const GameFolder&) = delete;
+    GameFolder& operator=(const GameFolder&) = delete;
+
+    VirtualFile Add(std::string name, std::vector<u8> data) {
+        auto file = std::make_shared<VectorVfsFile>(std::move(data), std::move(name), dir);
+        dir->AddFile(file);
+        return file;
+    }
+};
+
 TEST_CASE("Updates and DLC next to a game are registered", "[core][file_sys][game_folder]") {
     constexpr u64 Base = 0x0100ABCD00010000ULL;
     constexpr u64 Other = 0x0100ABCD00020000ULL;
     constexpr u64 Update = GetUpdateTitleID(Base);
     constexpr u64 Dlc = Base + 0x1001;
+    constexpr u64 OwnDlc = Base + 0x1002;
+    constexpr u64 SubfolderDlc = Base + 0x1003;
     const auto container = [](u64 title_id, TitleType type, u32 version) {
         const bool dlc = type == TitleType::AOC;
         CNMTHeader header{};
@@ -879,19 +902,18 @@ TEST_CASE("Updates and DLC next to a game are registered", "[core][file_sys][gam
                               MakePfs0WithFiles({{"main", {0}}}))},
         });
     };
-    const auto folder = std::make_shared<VectorVfsDirectory>();
-    const auto add = [&folder](std::string name, std::vector<u8> data) {
-        auto file = std::make_shared<VectorVfsFile>(std::move(data), std::move(name), folder);
-        folder->AddFile(file);
-        return file;
-    };
-    const auto game = add("game.nsp", container(Base, TitleType::Application, 0));
-    add("update 1.nsp", container(Update, TitleType::Update, 0x10000));
-    add("update 2.NSP", container(Update, TitleType::Update, 0x20000));
-    add("dlc.nsp", container(Dlc, TitleType::AOC, 0));
-    add("other.nsp", container(Other, TitleType::Application, 0));
-    add("broken.nsp", {1, 2, 3});
-    add("update.txt", container(Update, TitleType::Update, 0x30000));
+    GameFolder folder;
+    const auto game = folder.Add("game.nsp", container(OwnDlc, TitleType::AOC, 0));
+    folder.Add("update 1.nsp", container(Update, TitleType::Update, 0x10000));
+    folder.Add("update 2.NSP", container(Update, TitleType::Update, 0x20000));
+    folder.Add("dlc.nsp", container(Dlc, TitleType::AOC, 0));
+    folder.Add("other.nsp", container(Other, TitleType::Application, 0));
+    folder.Add("broken.nsp", {1, 2, 3});
+    folder.Add("update.txt", container(Update, TitleType::Update, 0x30000));
+    folder.dir->AddDirectory(std::make_shared<VectorVfsDirectory>(
+        std::vector<VirtualFile>{
+            std::make_shared<VectorVfsFile>(container(SubfolderDlc, TitleType::AOC, 0), "dlc.nsp")},
+        std::vector<VirtualDir>{}, "subfolder"));
 
     ManualContentProvider provider;
     provider.AddEntriesFromGameFolder(game);
@@ -901,8 +923,10 @@ TEST_CASE("Updates and DLC next to a game are registered", "[core][file_sys][gam
     CHECK(versions.front().version == 0x20000);
     CHECK(provider.HasEntry(Update, ContentRecordType::Program));
     CHECK(provider.HasEntry(Dlc, ContentRecordType::Data));
-    // The caller registers the game itself, and other games stay out.
+    // The caller registers the game itself, and other games and subfolders stay out.
+    CHECK_FALSE(provider.HasEntry(OwnDlc, ContentRecordType::Data));
     CHECK(provider.ListEntriesFilter(TitleType::Application, {}, {}).empty());
+    CHECK_FALSE(provider.HasEntry(SubfolderDlc, ContentRecordType::Data));
 
     // A file without a folder adds nothing.
     ManualContentProvider alone;
@@ -934,25 +958,21 @@ TEST_CASE("A program only an update has is not loaded from a disabled update",
         return MakeDiscoveryNca(title_id, NcaHeader::ContentType::Meta,
                                 MakePfs0WithFiles({{"title.cnmt", cnmt.Serialize()}}));
     };
-    const auto folder = std::make_shared<VectorVfsDirectory>();
-    const auto add = [&folder](std::string name, std::vector<u8> data) {
-        auto file = std::make_shared<VectorVfsFile>(std::move(data), std::move(name), folder);
-        folder->AddFile(file);
-        return file;
-    };
-    const auto game =
-        add("game.nsp", MakePfs0WithFiles({
-                            {"base.cnmt.nca", meta(Base, TitleType::Application, 0, 1)},
-                            {"11111111111111111111111111111111.nca",
-                             MakeDiscoveryNca(Base, NcaHeader::ContentType::Program, section)},
-                        }));
-    add("update.nsp", MakePfs0WithFiles({
-                          {"update.cnmt.nca", meta(Update, TitleType::Update, Version, 2)},
-                          {"11111111111111111111111111111111.nca",
-                           MakeDiscoveryNca(Update, NcaHeader::ContentType::Program, section)},
-                          {"22222222222222222222222222222222.nca",
-                           MakeDiscoveryNca(Update + 1, NcaHeader::ContentType::Program, section)},
-                      }));
+    GameFolder folder;
+    const auto game = folder.Add(
+        "game.nsp", MakePfs0WithFiles({
+                        {"base.cnmt.nca", meta(Base, TitleType::Application, 0, 1)},
+                        {"11111111111111111111111111111111.nca",
+                         MakeDiscoveryNca(Base, NcaHeader::ContentType::Program, section)},
+                    }));
+    folder.Add("update.nsp",
+               MakePfs0WithFiles({
+                   {"update.cnmt.nca", meta(Update, TitleType::Update, Version, 2)},
+                   {"11111111111111111111111111111111.nca",
+                    MakeDiscoveryNca(Update, NcaHeader::ContentType::Program, section)},
+                   {"22222222222222222222222222222222.nca",
+                    MakeDiscoveryNca(Update + 1, NcaHeader::ContentType::Program, section)},
+               }));
 
     // As eden-cli registers them.
     ManualContentProvider provider;
