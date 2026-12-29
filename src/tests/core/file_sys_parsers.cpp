@@ -29,6 +29,7 @@
 #include "common/hex_util.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/crypto/key_manager.h"
 #include "core/crypto/xts_encryption_layer.h"
@@ -908,6 +909,82 @@ TEST_CASE("Updates and DLC next to a game are registered", "[core][file_sys][gam
     alone.AddEntriesFromGameFolder(MakeFile({0}));
     alone.AddEntriesFromGameFolder(nullptr);
     CHECK(alone.ListEntriesFilter({}, {}, {}).empty());
+}
+
+TEST_CASE("A program only an update has is not loaded from a disabled update",
+          "[core][file_sys][game_folder]") {
+    constexpr u64 Base = 0x0100ABCD00010000ULL;
+    constexpr u64 Update = GetUpdateTitleID(Base);
+    constexpr u32 Version = 0x20000;
+    const auto section = MakePfs0WithFiles({{"main", {0}}});
+    const auto meta = [](u64 title_id, TitleType type, u32 version, u16 programs) {
+        CNMTHeader header{};
+        header.title_id = title_id;
+        header.title_version = version;
+        header.type = type;
+        header.table_offset = sizeof(OptionalHeader);
+        header.number_content_entries = programs;
+        std::vector<ContentRecord> records(programs);
+        for (u16 i = 0; i < programs; ++i) {
+            records[i].type = ContentRecordType::Program;
+            records[i].nca_id.fill(static_cast<u8>(0x11 * (i + 1)));
+            records[i].id_offset = static_cast<u8>(i);
+        }
+        const CNMT cnmt{header, {}, records, {}};
+        return MakeDiscoveryNca(title_id, NcaHeader::ContentType::Meta,
+                                MakePfs0WithFiles({{"title.cnmt", cnmt.Serialize()}}));
+    };
+    const auto folder = std::make_shared<VectorVfsDirectory>();
+    const auto add = [&folder](std::string name, std::vector<u8> data) {
+        auto file = std::make_shared<VectorVfsFile>(std::move(data), std::move(name), folder);
+        folder->AddFile(file);
+        return file;
+    };
+    const auto game =
+        add("game.nsp", MakePfs0WithFiles({
+                            {"base.cnmt.nca", meta(Base, TitleType::Application, 0, 1)},
+                            {"11111111111111111111111111111111.nca",
+                             MakeDiscoveryNca(Base, NcaHeader::ContentType::Program, section)},
+                        }));
+    add("update.nsp", MakePfs0WithFiles({
+                          {"update.cnmt.nca", meta(Update, TitleType::Update, Version, 2)},
+                          {"11111111111111111111111111111111.nca",
+                           MakeDiscoveryNca(Update, NcaHeader::ContentType::Program, section)},
+                          {"22222222222222222222222222222222.nca",
+                           MakeDiscoveryNca(Update + 1, NcaHeader::ContentType::Program, section)},
+                      }));
+
+    // As eden-cli registers them.
+    ManualContentProvider provider;
+    REQUIRE(provider.AddEntriesFromContainer(game));
+    provider.AddEntriesFromGameFolder(game);
+    REQUIRE(provider.HasEntry(Update + 1, ContentRecordType::Program));
+    Core::System system{Service::Account::ProfileStorage::Scratch};
+    system.SetContentProvider(std::make_unique<ContentProviderUnion>());
+    system.RegisterContentProvider(ContentProviderUnionSlot::FrontendManual, &provider);
+
+    // The user disables an update for the game, not for each of its programs.
+    auto& disabled = Settings::values.disabled_addons;
+    const auto previous = std::exchange(disabled, {});
+    SCOPE_EXIT {
+        disabled = previous;
+    };
+    const auto load = [&] { return Loader::GetLoader(system, game, Base, 1); };
+
+    const auto enabled = load();
+    REQUIRE(enabled != nullptr);
+    CHECK(enabled->GetFileType() == Loader::FileType::NCA);
+    u64 program_id = 0;
+    REQUIRE(enabled->ReadProgramId(program_id) == Loader::ResultStatus::Success);
+    CHECK(program_id == Base + 1);
+
+    for (const std::string& key : {std::string{"Update"}, fmt::format("Update@{}", Version)}) {
+        INFO(key);
+        disabled[Base] = {key};
+        const auto container = load();
+        REQUIRE(container != nullptr);
+        CHECK(container->GetFileType() == Loader::FileType::NSP);
+    }
 }
 
 TEST_CASE("Manual update registration ignores unsupported content record types", "[boot-version]") {
